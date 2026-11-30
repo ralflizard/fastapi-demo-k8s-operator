@@ -9,5 +9,4 @@ __pycache__/
 .vscode/
 graphify-out/
 registry.yaml
-rocks/migrator-rock/fastapi-migrator_0.1_amd64.rock
-rocks/migrator-rock-2/fastapi-migrator-2_0.1_amd64.rock
+rocks/**/*.rock
