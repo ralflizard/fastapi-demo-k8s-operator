@@ -1,0 +1,18 @@
+name: fastapi-migrator
+base: ubuntu@24.04
+version: "0.1"
+summary: Ephemeral migration rock for Zero-to-Hero FastAPI charm
+description: Runs DB schema migrations and seed scripts via a K8s Job.
+platforms:
+  amd64:
+
+parts:
+  migrator:
+    plugin: python
+    source: .
+    build-packages:
+      - python3-venv
+    stage-packages:
+      - python3-venv
+    build-environment:
+      - PIP_BREAK_SYSTEM_PACKAGES: "1"

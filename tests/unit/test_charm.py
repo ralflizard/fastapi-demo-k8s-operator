@@ -1,8 +1,14 @@
+import dataclasses
+import json
+from unittest.mock import MagicMock
+
 import ops
 import pytest
+from lightkube.core.exceptions import ApiError
 from ops import testing
 
 from charm import FastAPIDemoCharm
+from migrations import Migrator
 
 # The default Pebble layer in the application image.
 # Defined in https://github.com/canonical/api_demo_server/blob/master/rockcraft.yaml
@@ -194,3 +200,126 @@ def test_get_db_info_action_show_password():
         "db-username": "foo",
         "db-password": "bar",
     }
+
+
+def _state(leader=True, pending=True, done=()):
+    relation = testing.Relation(
+        endpoint="database",
+        interface="postgresql_client",
+        remote_app_name="postgresql-k8s",
+        remote_app_data={"endpoints": "example.com:5432", "username": "foo", "password": "bar"},
+        local_app_data={"database": "names_db"},
+    )
+    peer = testing.PeerRelation(
+        endpoint="migrations",
+        local_app_data={
+            "migrations-pending": "true" if pending else "false",
+            "migrations-done": json.dumps(list(done)),
+        },
+    )
+    container = testing.Container(name="demo-server", can_connect=True, layers={"rock": ROCK_LAYER})
+    return testing.State(
+        containers={container}, relations={relation, peer}, leader=leader
+    )
+
+
+def _job(succeeded=None, failed=None):
+    job = MagicMock()
+    job.status.succeeded = succeeded
+    job.status.failed = failed
+    return job
+
+
+def _client(monkeypatch, jobs=None):
+    """Mock lightkube; `jobs` maps job name to a Job, anything else is 404."""
+    jobs = jobs or {}
+    client = MagicMock()
+
+    def get(res, name):
+        if name not in jobs:
+            raise ApiError(response=MagicMock(status_code=404, json=lambda: {"code": 404}))
+        return jobs[name]
+
+    client.get.side_effect = get
+    monkeypatch.setattr("migrations.Client", lambda **kw: client)
+    monkeypatch.setattr(Migrator, "_image", lambda self, step: f"registry/{step}:1")
+    return client
+
+
+def _created(client):
+    return [c.args[0].metadata.name for c in client.create.call_args_list]
+
+
+def _peer_data(state):
+    return next(iter(state.get_relations("migrations"))).local_app_data
+
+
+def test_upgrade_charm_runs_only_first_step(mock_version, monkeypatch):
+    client = _client(monkeypatch)
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_out = ctx.run(ctx.on.upgrade_charm(), _state(pending=False))
+    assert _created(client) == ["fastapi-demo-migration-migration-1"]
+    assert isinstance(state_out.unit_status, testing.MaintenanceStatus)
+
+
+def test_next_step_starts_after_success(mock_version, monkeypatch):
+    jobs = {"fastapi-demo-migration-migration-1": _job(succeeded=1)}
+    client = _client(monkeypatch, jobs)
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_out = ctx.run(ctx.on.update_status(), _state())
+    assert json.loads(_peer_data(state_out)["migrations-done"]) == ["migration-1"]
+    assert _created(client) == ["fastapi-demo-migration-migration-2"]
+
+
+def test_all_steps_done_configures_workload(mock_version, monkeypatch):
+    jobs = {"fastapi-demo-migration-migration-2": _job(succeeded=1)}
+    _client(monkeypatch, jobs)
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_out = ctx.run(ctx.on.update_status(), _state(done=["migration-1"]))
+    assert _peer_data(state_out)["migrations-pending"] == "false"
+    assert "fastapi" in state_out.get_container("demo-server").plan.services
+
+
+def test_failure_blocks_and_resumes_at_failed_step(mock_version, monkeypatch):
+    jobs = {"fastapi-demo-migration-migration-2": _job(failed=1)}
+    client = _client(monkeypatch, jobs)
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_out = ctx.run(ctx.on.update_status(), _state(done=["migration-1"]))
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "migration-2" in _peer_data(state_out)["migrations-error"]
+
+    # A new upgrade-charm clears the error and retries only the failed step.
+    client = _client(monkeypatch)
+    state_in = _state(done=["migration-1"])
+    state_in = dataclasses.replace(
+        state_in,
+        relations={
+            r if r.endpoint != "migrations" else dataclasses.replace(
+                r, local_app_data={**r.local_app_data, "migrations-error": "x"}
+            )
+            for r in state_in.relations
+        },
+    )
+    ctx.run(ctx.on.upgrade_charm(), state_in)
+    assert _created(client) == ["fastapi-demo-migration-migration-2"]
+
+
+def test_non_leader_does_not_migrate(mock_version, monkeypatch):
+    client = _client(monkeypatch)
+    ctx = testing.Context(FastAPIDemoCharm)
+    ctx.run(ctx.on.upgrade_charm(), _state(leader=False))
+    client.create.assert_not_called()
+
+
+def test_reconcile_requests_missing_database(mock_version, monkeypatch):
+    _client(monkeypatch)
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_in = _state(pending=False)
+    db = next(iter(state_in.get_relations("database")))
+    state_in = dataclasses.replace(
+        state_in,
+        relations={r for r in state_in.relations if r is not db}
+        | {dataclasses.replace(db, local_app_data={})},
+    )
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
+    assert next(iter(state_out.get_relations("database"))).local_app_data["database"] == "names_db"

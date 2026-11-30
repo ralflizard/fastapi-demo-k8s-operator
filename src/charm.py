@@ -9,8 +9,6 @@ import urllib.error
 
 import ops
 from charms.data_platform_libs.v0.data_interfaces import (
-    DatabaseCreatedEvent,
-    DatabaseEndpointsChangedEvent,
     DatabaseRequires,
 )
 from charms.grafana_k8s.v0.grafana_dashboard import GrafanaDashboardProvider
@@ -18,6 +16,7 @@ from charms.loki_k8s.v1.loki_push_api import LogForwarder
 from charms.prometheus_k8s.v0.prometheus_scrape import MetricsEndpointProvider
 
 import fastapi_demo
+from migrations import Migrator
 
 # Log messages can be retrieved using juju debug-log
 logger = logging.getLogger(__name__)
@@ -25,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 DATABASE_RELATION = "database"
 DATABASE_NAME = "names_db"
+# Ordered oci-image resources, each run as a Job; add a name here to register a step.
+MIGRATION_STEPS = ["migration-1", "migration-2"]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -54,16 +55,21 @@ class FastAPIDemoCharm(ops.CharmBase):
         super().__init__(framework)
         self.container: ops.Container = self.unit.get_container("demo-server")
         self.pebble_service_name: str = "fastapi"
-        framework.observe(self.on["demo-server"].pebble_ready, self._on_demo_server_pebble_ready)
-        framework.observe(self.on.config_changed, self._on_config_changed)
+        self.migrator: Migrator = Migrator(self, MIGRATION_STEPS, self._migration_env)
+        framework.observe(self.on["demo-server"].pebble_ready, self._reconcile)
+        framework.observe(self.on.config_changed, self._reconcile)
+        framework.observe(self.on.leader_elected, self._reconcile)
+        framework.observe(self.on.update_status, self._reconcile)
+        framework.observe(self.on.upgrade_charm, self._on_upgrade_charm)
         framework.observe(self.on.collect_unit_status, self._on_collect_status)
         self.database: DatabaseRequires = DatabaseRequires(
             self,
             relation_name=DATABASE_RELATION,
             database_name=DATABASE_NAME,
         )
-        framework.observe(self.database.on.database_created, self._on_database_endpoint)
-        framework.observe(self.database.on.endpoints_changed, self._on_database_endpoint)
+        framework.observe(self.on[DATABASE_RELATION].relation_created, self._reconcile)
+        framework.observe(self.database.on.database_created, self._reconcile)
+        framework.observe(self.database.on.endpoints_changed, self._reconcile)
         framework.observe(self.on.get_db_info_action, self._on_get_db_info_action)
 
         try:
@@ -103,20 +109,36 @@ class FastAPIDemoCharm(ops.CharmBase):
             )
         event.set_results(output)
 
-    def _on_database_endpoint(
-        self, _: DatabaseCreatedEvent | DatabaseEndpointsChangedEvent
-    ) -> None:
-        """Event is fired when the database is created or its endpoint is changed."""
-        self._replan_workload()
+    def _reconcile(self, _: ops.EventBase | None = None) -> None:
+        """Bring the workload and any pending migration in line with the desired state."""
+        try:
+            config = self.load_config(FastAPIConfig)
+        except ValueError as e:
+            logger.error("Configuration error: %s", e)
+            return
+        if self.unit.is_leader():
+            self._request_database()
+        if not self.unit.is_leader():
+            logger.debug("Not leader; skipping migration")
+        elif not self.migrator.reconcile():
+            logger.info("Migration not finished; workload configuration postponed")
+            return
+        self._configure_workload(config)
 
-    def _on_config_changed(self, _: ops.ConfigChangedEvent) -> None:
-        self._replan_workload()
+    def _request_database(self) -> None:
+        """Ask the provider for the database; the library only does it once, on relation-created."""
+        for relation in self.model.relations[DATABASE_RELATION]:
+            if not relation.data[self.app].get("database"):
+                logger.info("Requesting database %s on relation %s", DATABASE_NAME, relation.id)
+                self.database.update_relation_data(relation.id, {"database": DATABASE_NAME})
 
     def _on_collect_status(self, event: ops.CollectStatusEvent) -> None:
         try:
             _ = self.load_config(FastAPIConfig)
         except ValueError as e:
             event.add_status(ops.BlockedStatus(str(e)))
+        if migration_status := self.migrator.status():
+            event.add_status(migration_status)
         if not self.model.get_relation(DATABASE_RELATION):
             event.add_status(ops.BlockedStatus("Waiting for database relation"))
         elif not self.database.fetch_relation_data():
@@ -127,7 +149,7 @@ class FastAPIDemoCharm(ops.CharmBase):
             event.add_status(ops.MaintenanceStatus("Waiting for Pebble in workload container"))
         else:
             if not status.is_running():
-                event.add_status(ops.MaintenanceStatus("Waiting for hte service to start up"))
+                event.add_status(ops.MaintenanceStatus("Waiting for the service to start up"))
         # Validate if this is correct.
         event.add_status(ops.ActiveStatus())
 
@@ -146,14 +168,8 @@ class FastAPIDemoCharm(ops.CharmBase):
         }
         return ops.pebble.Layer(layer)
 
-    def _replan_workload(self) -> None:
+    def _configure_workload(self, config: FastAPIConfig) -> None:
         """Define and start a workload using the Pebble API."""
-        self.unit.status = ops.MaintenanceStatus("Assembling Pebble layers")
-        try:
-            config = self.load_config(FastAPIConfig)
-        except ValueError as e:
-            logger.error("Configuration error: %s", e)
-            return
         env = self.get_app_environment()
         try:
             self.container.add_layer(
@@ -184,9 +200,6 @@ class FastAPIDemoCharm(ops.CharmBase):
             raise RuntimeError("workload is not available")
         self.unit.set_workload_version(version)
 
-    def _on_demo_server_pebble_ready(self, _: ops.PebbleReadyEvent) -> None:
-        self._replan_workload()
-
     def get_app_environment(self) -> dict[str, str]:
         """Return a dict of env vars for the app."""
         db_data = self.fetch_database_relation_data()
@@ -202,7 +215,7 @@ class FastAPIDemoCharm(ops.CharmBase):
     def fetch_database_relation_data(self) -> dict[str, str]:
         """Retrieve relation data from a database."""
         relations = self.database.fetch_relation_data()
-        logger.debug("Got following database data: %s", relations)
+        logger.info("Got following database data: %s", relations)
         for data in relations.values():
             if not data:
                 continue
@@ -216,6 +229,21 @@ class FastAPIDemoCharm(ops.CharmBase):
             }
             return db_data
         return {}
+
+    def _on_upgrade_charm(self, _: ops.UpgradeCharmEvent) -> None:
+        self.migrator.mark_needed()
+        self._reconcile()
+
+    def _migration_env(self) -> dict[str, str] | None:
+        """Environment for migration Jobs, or None until the database is ready."""
+        db_data = self.fetch_database_relation_data()
+        if not db_data:
+            return None
+        uri = (
+            f"postgresql://{db_data['db_username']}:{db_data['db_password']}"
+            f"@{db_data['db_host']}:{db_data['db_port']}/{DATABASE_NAME}"
+        )
+        return {"DATABASE_URI": uri}
 
 
 if __name__ == "__main__":  # pragma: nocover

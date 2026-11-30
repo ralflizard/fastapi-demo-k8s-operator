@@ -15,6 +15,21 @@ More information: https://charmhub.io/fastapi-demo
 
 Describe your charm in one or two sentences.
 
+## Database migrations
+
+On `upgrade-charm`, the leader runs the oci-image resources listed in `MIGRATION_STEPS` (`src/charm.py`) as Kubernetes Jobs, in order. Each step starts only after the previous one succeeds. Progress is stored in the `migrations` peer relation, so a failed upgrade resumes at the failed step on the next `juju refresh`. Every migration image must be idempotent. To add a step, declare a new `oci-image` resource and append its name to `MIGRATION_STEPS`.
+
+The charm needs `--trust` to create Jobs:
+
+```
+juju deploy ./fastapi-demo_amd64.charm --trust \
+  --resource demo-server-image=<image> \
+  --resource migration-1=<registry>/fastapi-migrator:0.1 \
+  --resource migration-2=<registry>/fastapi-migrator-2:0.1
+```
+
+Build the rocks with `rockcraft pack` in `rocks/migrator-rock` and `rocks/migrator-rock-2`.
+
 ## Other resources
 
 <!-- If your charm is documented somewhere else other than Charmhub, provide a link separately. -->

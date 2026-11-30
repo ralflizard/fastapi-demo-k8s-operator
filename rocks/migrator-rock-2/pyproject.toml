@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "migrator-2"
+version = "0.1.0"
+dependencies = [
+    "psycopg2-binary",
+]
+
+[project.scripts]
+migrate = "migrate:main"
+
+[tool.setuptools]
+py-modules = ["migrate"]
