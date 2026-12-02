@@ -38,6 +38,7 @@ class Migrator:
         self.env_factory = env_factory
         self.peer_relation = peer_relation
         self.command = command or ["/usr/bin/migrate"]
+        self.missing_rbac = False
 
     @property
     def _data(self) -> ops.RelationDataContent | None:
@@ -70,6 +71,11 @@ class Migrator:
 
     def status(self) -> ops.StatusBase | None:
         """Status to report, or None when nothing is pending."""
+        if self.missing_rbac:
+            return ops.BlockedStatus(
+                f"""Missing RBAC for migration jobs.
+                Run: juju trust {self.charm.app.name} --scope=cluster"""
+            )
         if self.error:
             return ops.BlockedStatus(f"Migration failed: {self.error}")
         if self.pending:
@@ -92,9 +98,11 @@ class Migrator:
             return self._advance(env)
         except ApiError as e:
             if e.status.code == 403:
-                msg = "Not authorised to manage Jobs; deploy the charm with --trust"
-            else:
-                msg = f"Kubernetes API error: {e.status.message}"
+                # Not sticky: retried on the next hook (update-status) once trusted.
+                logger.warning("Missing RBAC to manage migration Jobs")
+                self.missing_rbac = True
+                return False
+            msg = f"Kubernetes API error: {e.status.message}"
         except Exception as e:  # noqa: BLE001
             msg = str(e)
         logger.error("Migration failed: %s", msg)

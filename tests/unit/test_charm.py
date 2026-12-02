@@ -323,3 +323,16 @@ def test_reconcile_requests_missing_database(mock_version, monkeypatch):
     )
     state_out = ctx.run(ctx.on.config_changed(), state_in)
     assert next(iter(state_out.get_relations("database"))).local_app_data["database"] == "names_db"
+
+
+def test_missing_rbac_blocks_without_sticky_error(mock_version, monkeypatch):
+    client = _client(monkeypatch)
+    client.create.side_effect = ApiError(
+        response=MagicMock(status_code=403, json=lambda: {"code": 403})
+    )
+    ctx = testing.Context(FastAPIDemoCharm)
+    state_out = ctx.run(ctx.on.update_status(), _state())
+    assert isinstance(state_out.unit_status, testing.BlockedStatus)
+    assert "juju trust fastapi-demo --scope=cluster" in state_out.unit_status.message
+    assert _peer_data(state_out).get("migrations-error", "") == ""
+    assert _peer_data(state_out)["migrations-pending"] == "true"

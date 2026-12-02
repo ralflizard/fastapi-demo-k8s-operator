@@ -19,7 +19,14 @@ Describe your charm in one or two sentences.
 
 On `upgrade-charm`, the leader runs the oci-image resources listed in `MIGRATION_STEPS` (`src/charm.py`) as Kubernetes Jobs, in order. Each step starts only after the previous one succeeds. Progress is stored in the `migrations` peer relation, so a failed upgrade resumes at the failed step on the next `juju refresh`. Every migration image must be idempotent. To add a step, declare a new `oci-image` resource and append its name to `MIGRATION_STEPS`.
 
-The charm needs `--trust` to create Jobs:
+The charm needs trust to create Jobs. Without it the unit goes Blocked and retries on every hook, so you can grant trust only for the upgrade and revoke it afterwards:
+
+```
+juju trust fastapi-demo --scope=cluster
+juju trust fastapi-demo --remove --scope=cluster
+```
+
+Or deploy with it:
 
 ```
 juju deploy ./fastapi-demo_amd64.charm --trust \
