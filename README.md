@@ -37,6 +37,51 @@ juju deploy ./fastapi-demo_amd64.charm --trust \
 
 Build the rocks with `rockcraft pack` in `rocks/migrator-rock` and `rocks/migrator-rock-2`.
 
+### Step by Step Demo
+
+```
+juju deploy postgresql-k8s --trust --channel 14/stable
+cd fastapi-demo
+charmcraft clean && charmcraft pack
+juju deploy ./fastapi-demo_amd64.charm --resource demo-server-image=ghcr.io/canonical/api_demo_server/api-demo-server:3.0.0
+juju integrate fastapi-demo postgresql-k8s
+```
+
+Test service is running
+
+```
+curl -s http://localhost:32000/v2/_catalog | jq .
+curl -X POST http://<UNIT-IP>:8000/addname/ -H 'accept: application/json'   -H 'Content-Type: application/x-www-form-urlencoded'   -d 'name=ralfaro' | jq .
+curl -s http://<UNIT-IP>:8000/names | jq .
+```
+
+This call should fail
+
+```
+curl -s http://<UNIT-IP>:8000/announcements | jq .
+```
+
+Install new version
+
+```
+juju model-config update-status-hook-interval=15s
+charmcraft clean && charmcraft pack
+juju refresh fastapi-demo --path=./fastapi-demo_amd64.charm --resource demo-server-image=localhost:32000/api-demo-server:3.3.0 --resource migration-1=localhost:32000/fastapi-migrator:v1 --resource migration-2=localhost:32000/fastapi-migrator-2:v1
+juju trust fastapi-demo --scope=cluster
+```
+
+After install, remove trust permission
+
+```
+juju trust fastapi-demo --remove
+```
+
+Test that new endpoint is available
+
+```
+curl -s http://<UNIT-IP>:8000/announcements | jq .
+```
+
 ## Other resources
 
 <!-- If your charm is documented somewhere else other than Charmhub, provide a link separately. -->
