@@ -89,6 +89,10 @@ requires:
     interface: loki_push_api
     optional: true
 
+peers:
+  migrations:
+    interface: fastapi_demo_migrations
+
 provides:
   metrics-endpoint:
     interface: prometheus_scrape
@@ -124,3 +128,9 @@ resources:
     # The test_deploy function in tests/integration/test_charm.py reads upstream-source
     # to determine which OCI image to use when running the charm's integration tests.
     upstream-source: ghcr.io/canonical/api_demo_server/api-demo-server:3.0.0
+  migration-1:
+    type: oci-image
+    description: Migration step 1 ROCK (runs first)
+  migration-2:
+    type: oci-image
+    description: Migration step 2 ROCK (runs after migration-1)
